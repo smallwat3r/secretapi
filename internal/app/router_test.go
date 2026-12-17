@@ -22,7 +22,7 @@ func TestNewRouter_Routes(t *testing.T) {
 			return nil
 		},
 	}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
 
 	testCases := []struct {
@@ -61,7 +61,7 @@ func TestNewRouter_CreateEndpoint(t *testing.T) {
 			return nil
 		},
 	}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
 
 	reqBody := `{"secret":"test-secret"}`
@@ -80,11 +80,11 @@ func TestNewRouter_ReadEndpoint_ValidUUID(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{
-		GetSecretFunc: func(ctx context.Context, id string) ([]byte, error) {
-			return nil, domain.ErrNotFound
+		ReserveAttemptFunc: func(ctx context.Context, id string) ([]byte, int64, error) {
+			return nil, 0, domain.ErrNotFound
 		},
 	}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
 
 	// Valid UUID format
@@ -105,7 +105,7 @@ func TestNewRouter_ReadEndpoint_InvalidUUID(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
 
 	// Invalid UUID format - should not match route
@@ -126,7 +126,7 @@ func TestNewRouter_SecurityHeaders(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
@@ -147,7 +147,7 @@ func TestNewRouter_RedirectSlashes(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
 
 	// Request with trailing slash should redirect
@@ -160,5 +160,23 @@ func TestNewRouter_RedirectSlashes(t *testing.T) {
 	if rr.Code != http.StatusMovedPermanently {
 		t.Errorf("expected redirect status %d, got %d",
 			http.StatusMovedPermanently, rr.Code)
+	}
+}
+
+func TestNewRouter_APIResponsesAreNotStored(t *testing.T) {
+	handler := NewHandler(&mockSecretRepository{}, "", "")
+	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/config"},
+		{http.MethodPost, "/read/550e8400-e29b-41d4-a716-446655440000"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("X-Passcode", "a-b-c")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s: Cache-Control = %q, want no-store", tc.method, tc.path, got)
+		}
 	}
 }

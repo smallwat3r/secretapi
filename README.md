@@ -39,11 +39,12 @@ Always terminate TLS/SSL and serve the API over HTTPS, for example, by using a r
 - (Optional) Go 1.26 and Node 20 if building manually
 
 ### Quick start with Docker Compose
-Clone the repository and run:
+Clone the repository, create a `.env` with a Redis password and run:
 
+    cp .env.example .env    # then set REDIS_PASSWORD, e.g. to: openssl rand -hex 32
     docker compose up --build
 
-The service will be available at `http://localhost:8080`.
+The service will be available at `http://localhost:8080`, on this machine only. The compose file is meant for local use: HTTPS enforcement is off unless `NO_HTTPS=0`, and Redis keeps secrets in memory only, so they are lost when it restarts.
 
 ### Manual build and run
 
@@ -61,7 +62,7 @@ Environment variables:
 | `SHUTDOWN_TIMEOUT` | `5s` | Graceful shutdown timeout |
 | `NO_HTTPS` | (unset) | Set to `1` to disable HTTPS enforcement (for development) |
 | `CANONICAL_HOST` | (unset) | Canonical hostname for HTTPS redirects; prevents open redirect via a spoofed `Host` header. Example: `secretapi.example.com` |
-| `TRUSTED_PROXY_CIDR` | (unset) | CIDR range of your trusted reverse proxy. `X-Real-IP`/`X-Forwarded-For` headers are only trusted from this range. Example: `10.0.0.0/8` |
+| `TRUSTED_PROXY_CIDR` | (unset) | CIDR range of your trusted reverse proxy. Rate limiting only reads the client IP from proxy headers on connections from this range: `X-Real-IP` first, which the proxy must overwrite on every request, then the rightmost `X-Forwarded-For` entry outside the range. Example: `10.0.0.0/8` |
 | `DEFAULT_THEME` | (unset) | UI theme preference. Set to `light` or `dark`. |
 | `REDIS_PASSWORD` | (unset) | Redis password. Used by `docker-compose` to configure Redis and embedded in `REDIS_URL` (`redis://:password@host:port/db`). Not read directly by the Go binary. |
 
@@ -99,11 +100,11 @@ sudo mv secret-cli /usr/local/bin/
 
 #### Configuration
 
-By default, the CLI uses `https://secret.smallwat3r.com` as the API server. You can specify a different server by setting the `SECRET_API_URL` environment variable.
+By default, the CLI uses `https://secret.smallwat3r.com` as the API server. You can specify a different server by setting the `SECRET_API_URL` environment variable. The CLI only talks to servers over HTTPS, plain `http://` is accepted for `localhost` alone, and it will not follow a redirect to another host.
 
 Example:
 ```bash
-export SECRET_API_URL="http://<my_domain>"
+export SECRET_API_URL="https://<my_domain>"
 secret-cli create "a secret value"
 ```
 
@@ -138,7 +139,7 @@ $ secret-cli read http://localhost:8080/read/d47ef7c1-4a3b-412f-b6ab-5c25b2b68d3
 This is top secret
 ```
 
-Omit the passcode to be prompted for it, which keeps it out of your shell history.
+Omit the passcode to be prompted for it, which keeps it out of your shell history and off the screen.
 
 ### API Usage
 
@@ -174,16 +175,19 @@ You can host SecretAPI on any server or container platform that supports Docker.
 For production deployments:
 1. Use HTTPS through a reverse proxy like Nginx or Caddy.  
 2. Protect access to Redis with a password or private network.  
+3. Set `TRUSTED_PROXY_CIDR` to your proxy's range, or every client shares the proxy's IP and its rate limit. Make sure the proxy overwrites `X-Real-IP` with the address it sees, as a client could otherwise send its own and dodge the limit. Nginx does this with `proxy_set_header X-Real-IP $remote_addr;`. Caddy passes the client's header through unless you add `header_up X-Real-IP {remote_host}` to `reverse_proxy`.  
+4. Consider turning off Redis persistence (`--save "" --appendonly no`). Secrets are short-lived and stored encrypted, but snapshots put the ciphertexts on disk and in backups, where the passcode can be brute-forced offline at leisure. The trade-off is that pending secrets are lost when Redis restarts.  
+5. Size memory for key derivation: each one needs 64 MiB, and at most `GOMAXPROCS` run at once, which defaults to the container's CPU limit. Allow that many times 64 MiB on top of the server's own needs, or lower `GOMAXPROCS`.  
 
 ## Security notes
 
 - Encryption: AES-256-GCM.  
 - Key derivation: [Argon2id](https://pkg.go.dev/golang.org/x/crypto/argon2#hdr-Argon2id).  
 - Ephemerality: Secrets expire automatically and are deleted after reading or too many read attempts.  
-- Passcode: A memorable passcode is generated on the server for each secret by combining three random words (e.g., `word1-word2-word3`). With a word list of 7,775 words, this results in over 470 billion possible passcodes (7,775³), making it computationally infeasible to guess, also the secret gets deleted after 3 wrongs read attempts.
+- Passcode: A memorable passcode is generated on the server for each secret by combining three random words (e.g., `word1-word2-word3`). With a word list of 7,775 words, this results in over 470 billion possible passcodes (7,775³, about 39 bits). Guessing through the API is hopeless, as a secret is deleted after 3 wrong attempts, even when they are sent in parallel. Someone holding a copy of the Redis data could try passcodes offline instead, at the cost of one Argon2id derivation each, so keep Redis private and its data off disk (see [Hosting SecretAPI](#hosting-secretapi)).
 - Stateless: The API stores no passcodes, only encrypted data in Redis.
 
-SecretAPI is designed to minimize exposure, even the host server cannot decrypt stored secrets without the user's passcode.
+The encryption protects secrets at rest: Redis, its snapshots and its backups only ever hold ciphertext. It does not hide secrets from the server itself, which receives the plaintext, generates the passcode and returns both the link and the passcode to the creator. Anyone who controls the server, or compromises it, can read secrets as they are created, so only use an instance whose operator you trust.
 
 ## License
 

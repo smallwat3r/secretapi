@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -19,12 +20,19 @@ import (
 )
 
 type Handler struct {
-	repo         domain.SecretRepository
-	defaultTheme string
+	repo          domain.SecretRepository
+	defaultTheme  string
+	canonicalHost string // host for read URLs, falls back to the request's Host if empty
 }
 
-func NewHandler(repo domain.SecretRepository, defaultTheme string) *Handler {
-	return &Handler{repo: repo, defaultTheme: defaultTheme}
+func NewHandler(repo domain.SecretRepository, defaultTheme, canonicalHost string) *Handler {
+	return &Handler{repo: repo, defaultTheme: defaultTheme, canonicalHost: canonicalHost}
+}
+
+// isContextDone reports whether err comes from the request context ending,
+// in which case the client is gone or the timeout middleware answers it.
+func isContextDone(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (h *Handler) HandleHealth(w http.ResponseWriter, r *http.Request) {
@@ -92,8 +100,11 @@ func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	blob, err := utility.Encrypt([]byte(req.Secret), passcode)
+	blob, err := utility.Encrypt(r.Context(), []byte(req.Secret), passcode)
 	if err != nil {
+		if isContextDone(err) {
+			return
+		}
 		utility.HttpError(w, http.StatusInternalServerError, "encryption failed")
 		return
 	}
@@ -113,9 +124,13 @@ func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	if isHTTPS(r) {
 		scheme = "https"
 	}
+	host := h.canonicalHost
+	if host == "" {
+		host = r.Host
+	}
 	readURL := &url.URL{
 		Scheme: scheme,
-		Host:   r.Host,
+		Host:   host,
 		Path:   "/read/" + id,
 	}
 
@@ -146,25 +161,35 @@ func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	blob, err := h.repo.GetSecret(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			utility.HttpError(w, http.StatusNotFound, "not found or expired")
-			return
-		}
+	blob, attempt, err := h.repo.ReserveAttempt(r.Context(), id)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		utility.HttpError(w, http.StatusNotFound, "not found or expired")
+		return
+	case errors.Is(err, domain.ErrTooManyAttempts):
+		utility.HttpError(w, http.StatusTooManyRequests,
+			"too many attempts in progress, try again shortly")
+		return
+	case err != nil:
+		log.Printf("failed to reserve read attempt: id=%s err=%v", id, err)
 		utility.HttpError(w, http.StatusInternalServerError, "failed to fetch secret")
 		return
 	}
 
-	plaintext, err := utility.Decrypt(blob, passcode)
+	// The attempt is already counted, so finish checking it even if the
+	// client goes away. The wait is bounded, as each secret allows at most
+	// MaxReadAttempts checks in flight.
+	settle := context.WithoutCancel(r.Context())
+	plaintext, err := utility.Decrypt(settle, blob, passcode)
 	if err != nil {
-		log.Printf("invalid passcode for secret: id=%s", id)
-		attempts, err := h.repo.IncrFailAndMaybeDelete(r.Context(), id)
-		if err != nil {
-			log.Printf("failed to record attempt: id=%s err=%v", id, err)
+		log.Printf("invalid passcode for secret: id=%s attempt=%d", id, attempt)
+		if attempt >= domain.MaxReadAttempts {
+			if _, err := h.repo.DeleteSecret(settle, id); err != nil {
+				log.Printf("failed to delete secret after last attempt: id=%s err=%v", id, err)
+			}
 		}
 		utility.WriteJSON(w, http.StatusUnauthorized, domain.ReadRes{
-			RemainingAttempts: utility.IntPtr(domain.MaxReadAttempts - int(attempts)),
+			RemainingAttempts: utility.IntPtr(domain.MaxReadAttempts - int(attempt)),
 		})
 		return
 	}

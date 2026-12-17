@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -223,79 +224,73 @@ func TestRateLimiter(t *testing.T) {
 	})
 }
 
-func TestStripPort(t *testing.T) {
-	cases := []struct{ input, want string }{
-		{"192.168.1.1:12345", "192.168.1.1"},
-		{"[::1]:80", "::1"},
-		{"10.0.0.1", "10.0.0.1"},
-	}
-	for _, c := range cases {
-		if got := stripPort(c.input); got != c.want {
-			t.Errorf("stripPort(%q) = %q, want %q", c.input, got, c.want)
-		}
-	}
-}
-
-func TestIPInCIDR(t *testing.T) {
+func TestRateLimiter_ClientSubject(t *testing.T) {
+	trusted := RateLimitConfig{TrustedProxyCIDR: "10.0.0.0/8"}
 	cases := []struct {
-		addr string
-		cidr string
-		want bool
+		name       string
+		cfg        RateLimitConfig
+		remoteAddr string
+		realIP     string
+		forwarded  []string
+		want       string
 	}{
-		{"10.0.0.1:1234", "10.0.0.0/8", true},
-		{"10.255.255.255:1234", "10.0.0.0/8", true},
-		{"192.168.1.1:1234", "10.0.0.0/8", false},
-		{"172.16.0.5:8080", "172.16.0.0/12", true},
-		{"bad-addr", "10.0.0.0/8", false},
-		{"10.0.0.1:1234", "invalid-cidr", false},
+		{"untrusted peer ignores headers", trusted, "1.2.3.4:9999", "9.9.9.9", []string{"8.8.8.8"}, "1.2.3.4"},
+		{"no trusted proxy ignores headers", RateLimitConfig{}, "10.0.0.1:1", "9.9.9.9", nil, "10.0.0.1"},
+		{"trusted peer uses X-Real-IP", trusted, "10.0.0.1:1", "9.9.9.9", []string{"8.8.8.8"}, "9.9.9.9"},
+		{"invalid X-Real-IP is ignored", trusted, "10.0.0.1:1", "not-an-ip", nil, "10.0.0.1"},
+		{"rightmost forwarded entry wins", trusted, "10.0.0.1:1", "", []string{"6.6.6.6, 5.5.5.5"}, "5.5.5.5"},
+		{"trusted hops are skipped", trusted, "10.0.0.1:1", "", []string{"6.6.6.6, 5.5.5.5, 10.0.0.2"}, "5.5.5.5"},
+		{"spoofed garbage on the left is ignored", trusted, "10.0.0.1:1", "", []string{"garbage, 5.5.5.5"}, "5.5.5.5"},
+		{"malformed rightmost entry stops the walk", trusted, "10.0.0.1:1", "", []string{"5.5.5.5, garbage"}, "10.0.0.1"},
+		{"all trusted hops use the leftmost", trusted, "10.0.0.1:1", "", []string{"10.0.0.3, 10.0.0.2"}, "10.0.0.3"},
+		{"repeated headers are read in order", trusted, "10.0.0.1:1", "", []string{"6.6.6.6", "5.5.5.5"}, "5.5.5.5"},
+		{"IPv6 is grouped by /64", RateLimitConfig{}, "[2001:db8:1:2:3:4:5:6]:443", "", nil, "2001:db8:1:2::/64"},
+		{"IPv4-mapped IPv6 is unmapped", RateLimitConfig{}, "[::ffff:1.2.3.4]:80", "", nil, "1.2.3.4"},
+		{"unparseable peer is used as is", RateLimitConfig{}, "@", "", nil, "@"},
 	}
 	for _, c := range cases {
-		got := ipInCIDR(c.addr, c.cidr)
-		if got != c.want {
-			t.Errorf("ipInCIDR(%q, %q) = %v, want %v", c.addr, c.cidr, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req.RemoteAddr = c.remoteAddr
+			if c.realIP != "" {
+				req.Header.Set("X-Real-IP", c.realIP)
+			}
+			for _, v := range c.forwarded {
+				req.Header.Add("X-Forwarded-For", v)
+			}
+			if got := NewRateLimiter(nil, c.cfg).clientSubject(req); got != c.want {
+				t.Errorf("clientSubject() = %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
-func TestRateLimiter_IPExtraction(t *testing.T) {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
+func TestRateLimiter_SpoofedForwardedForDoesNotBypassLimit(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	rl := NewRateLimiter(rdb, RateLimitConfig{
+		PostLimit: 2, GetLimit: 2, Window: time.Minute, TrustedProxyCIDR: "10.0.0.0/8",
 	})
+	wrapped := rl.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
 
-	t.Run("uses RemoteAddr when TrustedProxyCIDR is empty", func(t *testing.T) {
-		// With no CIDR set, proxy headers must be ignored even if present.
-		// We verify this indirectly: nil-redis limiter still passes through,
-		// so we just confirm the config field is wired correctly.
-		cfg := DefaultRateLimitConfig()
-		if cfg.TrustedProxyCIDR != "" {
-			t.Error("expected empty TrustedProxyCIDR in default config")
-		}
-		rl := NewRateLimiter(nil, cfg)
-		wrapped := rl.Handler(handler)
-
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.RemoteAddr = "1.2.3.4:9999"
-		req.Header.Set("X-Real-IP", "9.9.9.9")
+	// The proxy appends the real client to whatever the client sent, as
+	// nginx's $proxy_add_x_forwarded_for does, so only the left part varies.
+	var codes []int
+	for i := range 3 {
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.RemoteAddr = "10.0.0.1:1"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d, 198.51.100.7", i))
 		rr := httptest.NewRecorder()
 		wrapped.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusOK {
-			t.Errorf("expected %d, got %d", http.StatusOK, rr.Code)
-		}
-	})
-
-	t.Run("TrustedProxyCIDR propagates to middleware", func(t *testing.T) {
-		cfg := RateLimitConfig{
-			PostLimit:        10,
-			GetLimit:         10,
-			Window:           time.Minute,
-			TrustedProxyCIDR: "10.0.0.0/8",
-		}
-		rl := NewRateLimiter(nil, cfg)
-		if rl.trustedProxyCIDR != "10.0.0.0/8" {
-			t.Errorf("expected trustedProxyCIDR %q, got %q", "10.0.0.0/8", rl.trustedProxyCIDR)
-		}
-	})
+		codes = append(codes, rr.Code)
+	}
+	if codes[2] != http.StatusTooManyRequests {
+		t.Fatalf("rotating the spoofed entry escaped the limit, got %v", codes)
+	}
 }
 
 func TestContentLengthValidator(t *testing.T) {

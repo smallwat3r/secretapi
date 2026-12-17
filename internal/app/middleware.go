@@ -3,8 +3,8 @@ package app
 import (
 	"fmt"
 	"log"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -38,6 +38,15 @@ func ContentLengthValidator(maxSize int64) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// NoStore stops browsers and proxies from keeping API responses, which can
+// carry a passcode or a decrypted secret.
+func NoStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // SecurityHeadersConfig holds configuration for security headers middleware.
@@ -118,45 +127,91 @@ func DefaultRateLimitConfig() RateLimitConfig {
 	}
 }
 
-// stripPort removes the port from an addr of the form "host:port".
-func stripPort(addr string) string {
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
+// parseAddr parses an address with or without a port, as found in
+// RemoteAddr or a proxy header. IPv4-mapped IPv6 addresses are unmapped so
+// they match IPv4 ranges and share a rate limit bucket with their IPv4 form.
+func parseAddr(s string) (netip.Addr, bool) {
+	s = strings.TrimSpace(s)
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap().WithZone(""), true
 	}
-	return addr
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap().WithZone(""), true
+	}
+	return netip.Addr{}, false
 }
 
-// ipInCIDR reports whether addr (host or host:port) falls within the given CIDR.
-func ipInCIDR(addr, cidr string) bool {
-	ip := net.ParseIP(stripPort(addr))
-	if ip == nil {
-		return false
+// rateLimitSubject groups IPv6 clients by /64, the block a single host or
+// site is usually given, so rotating addresses within it does not reset the
+// limit.
+func rateLimitSubject(addr netip.Addr) string {
+	if addr.Is6() {
+		if prefix, err := addr.Prefix(64); err == nil {
+			return prefix.String()
+		}
 	}
-	_, network, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return false
-	}
-	return network.Contains(ip)
+	return addr.String()
 }
 
 // RateLimiterMiddleware uses Redis for distributed rate limiting.
 type RateLimiterMiddleware struct {
-	rdb              *redis.Client
-	postLimit        int
-	getLimit         int
-	window           time.Duration
-	trustedProxyCIDR string
+	rdb          *redis.Client
+	postLimit    int
+	getLimit     int
+	window       time.Duration
+	trustedProxy netip.Prefix // invalid (zero) when no proxy is trusted
 }
 
 // NewRateLimiter creates a new Redis-based rate limiter middleware.
 func NewRateLimiter(rdb *redis.Client, cfg RateLimitConfig) *RateLimiterMiddleware {
-	return &RateLimiterMiddleware{
-		rdb:              rdb,
-		postLimit:        cfg.PostLimit,
-		getLimit:         cfg.GetLimit,
-		window:           cfg.Window,
-		trustedProxyCIDR: cfg.TrustedProxyCIDR,
+	m := &RateLimiterMiddleware{
+		rdb:       rdb,
+		postLimit: cfg.PostLimit,
+		getLimit:  cfg.GetLimit,
+		window:    cfg.Window,
 	}
+	if cfg.TrustedProxyCIDR != "" {
+		prefix, err := netip.ParsePrefix(cfg.TrustedProxyCIDR)
+		if err != nil {
+			log.Printf("ignoring invalid trusted proxy CIDR %q: %v", cfg.TrustedProxyCIDR, err)
+		} else {
+			m.trustedProxy = prefix.Masked()
+		}
+	}
+	return m
+}
+
+// clientSubject returns what a request is counted against. Proxy headers are
+// only read when the connection comes from the trusted proxy, which must
+// overwrite X-Real-IP. Without it, the rightmost X-Forwarded-For entry outside
+// the trusted range is used, as entries further left can come from the
+// client. Header values that are not IP addresses are ignored.
+func (m *RateLimiterMiddleware) clientSubject(r *http.Request) string {
+	remote, ok := parseAddr(r.RemoteAddr)
+	if !ok {
+		return r.RemoteAddr
+	}
+	if !m.trustedProxy.IsValid() || !m.trustedProxy.Contains(remote) {
+		return rateLimitSubject(remote)
+	}
+
+	if realIP, ok := parseAddr(r.Header.Get("X-Real-IP")); ok {
+		return rateLimitSubject(realIP)
+	}
+
+	client := remote
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop, ok := parseAddr(hops[i])
+		if !ok {
+			break // nothing left of a malformed entry can be trusted
+		}
+		client = hop
+		if !m.trustedProxy.Contains(hop) {
+			break
+		}
+	}
+	return rateLimitSubject(client)
 }
 
 // Handler returns the HTTP middleware handler.
@@ -166,23 +221,6 @@ func (m *RateLimiterMiddleware) Handler(next http.Handler) http.Handler {
 		if m.rdb == nil {
 			next.ServeHTTP(w, r)
 			return
-		}
-
-		// Only trust proxy headers when the request originates from within the
-		// configured trusted CIDR. Without this guard a client that bypasses
-		// the reverse proxy can spoof X-Real-IP / X-Forwarded-For and rotate
-		// IPs freely to defeat rate limiting.
-		ip := stripPort(r.RemoteAddr)
-		if m.trustedProxyCIDR != "" && ipInCIDR(r.RemoteAddr, m.trustedProxyCIDR) {
-			if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
-				ip = realIP
-			} else if forwardedFor := r.Header.Get("X-Forwarded-For"); forwardedFor != "" {
-				if idx := strings.Index(forwardedFor, ","); idx != -1 {
-					ip = strings.TrimSpace(forwardedFor[:idx])
-				} else {
-					ip = strings.TrimSpace(forwardedFor)
-				}
-			}
 		}
 
 		var limit int
@@ -196,7 +234,7 @@ func (m *RateLimiterMiddleware) Handler(next http.Handler) http.Handler {
 			return
 		}
 
-		key := fmt.Sprintf("ratelimit:%s:%s", ip, r.Method)
+		key := fmt.Sprintf("ratelimit:%s:%s", m.clientSubject(r), r.Method)
 
 		// Use a pipeline to atomically increment and set expiry.
 		// This avoids a race condition where the process could crash between

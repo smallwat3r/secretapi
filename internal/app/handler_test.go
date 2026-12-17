@@ -8,22 +8,24 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/smallwat3r/secretapi/internal/domain"
 	"github.com/smallwat3r/secretapi/internal/utility"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 )
 
 type mockSecretRepository struct {
 	StoreSecretFunc func(ctx context.Context, id string, secret []byte,
 		ttl time.Duration) error
-	GetSecretFunc              func(ctx context.Context, id string) ([]byte, error)
-	DeleteSecretFunc           func(ctx context.Context, id string) (bool, error)
-	IncrFailAndMaybeDeleteFunc func(ctx context.Context, id string) (int64, error)
-	PingFunc                   func(ctx context.Context) error
+	ReserveAttemptFunc func(ctx context.Context, id string) ([]byte, int64, error)
+	DeleteSecretFunc   func(ctx context.Context, id string) (bool, error)
+	PingFunc           func(ctx context.Context) error
 }
 
 func (m *mockSecretRepository) StoreSecret(
@@ -35,11 +37,13 @@ func (m *mockSecretRepository) StoreSecret(
 	return nil
 }
 
-func (m *mockSecretRepository) GetSecret(ctx context.Context, id string) ([]byte, error) {
-	if m.GetSecretFunc != nil {
-		return m.GetSecretFunc(ctx, id)
+func (m *mockSecretRepository) ReserveAttempt(
+	ctx context.Context, id string,
+) ([]byte, int64, error) {
+	if m.ReserveAttemptFunc != nil {
+		return m.ReserveAttemptFunc(ctx, id)
 	}
-	return nil, nil
+	return nil, 0, domain.ErrNotFound
 }
 
 func (m *mockSecretRepository) DeleteSecret(ctx context.Context, id string) (bool, error) {
@@ -47,15 +51,6 @@ func (m *mockSecretRepository) DeleteSecret(ctx context.Context, id string) (boo
 		return m.DeleteSecretFunc(ctx, id)
 	}
 	return true, nil
-}
-
-func (m *mockSecretRepository) IncrFailAndMaybeDelete(
-	ctx context.Context, id string,
-) (int64, error) {
-	if m.IncrFailAndMaybeDeleteFunc != nil {
-		return m.IncrFailAndMaybeDeleteFunc(ctx, id)
-	}
-	return 0, nil
 }
 
 func (m *mockSecretRepository) Ping(ctx context.Context) error {
@@ -67,7 +62,7 @@ func (m *mockSecretRepository) Ping(ctx context.Context) error {
 
 func TestHandler_HandleHealth(t *testing.T) {
 	t.Run("returns ok without redis check", func(t *testing.T) {
-		handler := NewHandler(nil, "")
+		handler := NewHandler(nil, "", "")
 		req := httptest.NewRequest(http.MethodGet, "/health", nil)
 		rr := httptest.NewRecorder()
 
@@ -87,7 +82,7 @@ func TestHandler_HandleHealth(t *testing.T) {
 				return nil
 			},
 		}
-		handler := NewHandler(mockRepo, "")
+		handler := NewHandler(mockRepo, "", "")
 		req := httptest.NewRequest(http.MethodGet, "/health?redis=true", nil)
 		rr := httptest.NewRecorder()
 
@@ -107,7 +102,7 @@ func TestHandler_HandleHealth(t *testing.T) {
 				return errors.New("connection refused")
 			},
 		}
-		handler := NewHandler(mockRepo, "")
+		handler := NewHandler(mockRepo, "", "")
 		req := httptest.NewRequest(http.MethodGet, "/health?redis=true", nil)
 		rr := httptest.NewRecorder()
 
@@ -125,7 +120,7 @@ func TestHandler_HandleHealth(t *testing.T) {
 }
 
 func TestHandler_HandleConfig(t *testing.T) {
-	handler := NewHandler(nil, "")
+	handler := NewHandler(nil, "", "")
 	req := httptest.NewRequest(http.MethodGet, "/config", nil)
 	rr := httptest.NewRecorder()
 
@@ -161,7 +156,7 @@ func TestHandler_HandleConfig_DefaultTheme(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run("default_theme="+tc.defaultTheme, func(t *testing.T) {
-			handler := NewHandler(nil, tc.defaultTheme)
+			handler := NewHandler(nil, tc.defaultTheme, "")
 			req := httptest.NewRequest(http.MethodGet, "/config", nil)
 			rr := httptest.NewRecorder()
 
@@ -185,7 +180,7 @@ func TestHandler_HandleCreate(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 
 	t.Run("successful creation", func(t *testing.T) {
 		mockRepo.StoreSecretFunc = func(
@@ -305,22 +300,25 @@ func TestHandler_HandleRead(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 	secretID := "test-id"
 	passcode, err := utility.GeneratePasscode()
 	if err != nil {
 		t.Fatalf("failed to generate passcode: %v", err)
 	}
 	secretText := "my-secret"
-	encryptedSecret, _ := utility.Encrypt([]byte(secretText), passcode)
+	encryptedSecret, _ := utility.Encrypt(context.Background(), []byte(secretText), passcode)
+
+	// reserveFirst hands out the stored secret as the first attempt.
+	reserveFirst := func(ctx context.Context, id string) ([]byte, int64, error) {
+		if id == secretID {
+			return encryptedSecret, 1, nil
+		}
+		return nil, 0, domain.ErrNotFound
+	}
 
 	t.Run("successful read", func(t *testing.T) {
-		mockRepo.GetSecretFunc = func(ctx context.Context, id string) ([]byte, error) {
-			if id == secretID {
-				return encryptedSecret, nil
-			}
-			return nil, domain.ErrNotFound
-		}
+		mockRepo.ReserveAttemptFunc = reserveFirst
 		mockRepo.DeleteSecretFunc = func(ctx context.Context, id string) (bool, error) {
 			return true, nil
 		}
@@ -349,12 +347,7 @@ func TestHandler_HandleRead(t *testing.T) {
 	})
 
 	t.Run("successful read in plain format", func(t *testing.T) {
-		mockRepo.GetSecretFunc = func(ctx context.Context, id string) ([]byte, error) {
-			if id == secretID {
-				return encryptedSecret, nil
-			}
-			return nil, domain.ErrNotFound
-		}
+		mockRepo.ReserveAttemptFunc = reserveFirst
 		mockRepo.DeleteSecretFunc = func(ctx context.Context, id string) (bool, error) {
 			return true, nil
 		}
@@ -387,9 +380,7 @@ func TestHandler_HandleRead(t *testing.T) {
 	})
 
 	t.Run("not found", func(t *testing.T) {
-		mockRepo.GetSecretFunc = func(ctx context.Context, id string) ([]byte, error) {
-			return nil, domain.ErrNotFound
-		}
+		mockRepo.ReserveAttemptFunc = reserveFirst
 		req := httptest.NewRequest(http.MethodPost, "/read/wrong-id", nil)
 		req.Header.Set("X-Passcode", passcode)
 		rctx := chi.NewRouteContext()
@@ -404,14 +395,13 @@ func TestHandler_HandleRead(t *testing.T) {
 	})
 
 	t.Run("unauthorized - wrong passcode", func(t *testing.T) {
-		mockRepo.GetSecretFunc = func(ctx context.Context, id string) ([]byte, error) {
-			return encryptedSecret, nil
+		mockRepo.ReserveAttemptFunc = reserveFirst
+		deleteCalled := false
+		mockRepo.DeleteSecretFunc = func(ctx context.Context, id string) (bool, error) {
+			deleteCalled = true
+			return true, nil
 		}
-		mockRepo.IncrFailAndMaybeDeleteFunc = func(
-			ctx context.Context, id string,
-		) (int64, error) {
-			return 1, nil
-		}
+		t.Cleanup(func() { mockRepo.DeleteSecretFunc = nil })
 		req := httptest.NewRequest(http.MethodPost, "/read/"+secretID, nil)
 		req.Header.Set("X-Passcode", "wrong-pass")
 		rctx := chi.NewRouteContext()
@@ -433,12 +423,64 @@ func TestHandler_HandleRead(t *testing.T) {
 		if *res.RemainingAttempts != 2 {
 			t.Errorf("expected 2 remaining attempts, got %d", *res.RemainingAttempts)
 		}
+		if deleteCalled {
+			t.Error("secret must not be deleted before the last attempt")
+		}
+	})
+
+	t.Run("unauthorized - last attempt deletes the secret", func(t *testing.T) {
+		mockRepo.ReserveAttemptFunc = func(ctx context.Context, id string) ([]byte, int64, error) {
+			return encryptedSecret, domain.MaxReadAttempts, nil
+		}
+		var deletedID string
+		mockRepo.DeleteSecretFunc = func(ctx context.Context, id string) (bool, error) {
+			deletedID = id
+			return true, nil
+		}
+		t.Cleanup(func() { mockRepo.DeleteSecretFunc = nil })
+		req := httptest.NewRequest(http.MethodPost, "/read/"+secretID, nil)
+		req.Header.Set("X-Passcode", "wrong-pass")
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", secretID)
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		rr := httptest.NewRecorder()
+		handler.HandleRead(rr, req)
+		if status := rr.Code; status != http.StatusUnauthorized {
+			t.Errorf("wrong status: got %v want %v", status, http.StatusUnauthorized)
+		}
+		var res domain.ReadRes
+		if err := json.NewDecoder(rr.Body).Decode(&res); err != nil {
+			t.Fatalf("could not decode response: %v", err)
+		}
+		if res.RemainingAttempts == nil || *res.RemainingAttempts != 0 {
+			t.Errorf("expected 0 remaining attempts, got %v", res.RemainingAttempts)
+		}
+		if deletedID != secretID {
+			t.Errorf("expected secret %q to be deleted, got %q", secretID, deletedID)
+		}
+	})
+
+	t.Run("too many attempts in progress", func(t *testing.T) {
+		mockRepo.ReserveAttemptFunc = func(ctx context.Context, id string) ([]byte, int64, error) {
+			return nil, domain.MaxReadAttempts, domain.ErrTooManyAttempts
+		}
+		req := httptest.NewRequest(http.MethodPost, "/read/"+secretID, nil)
+		req.Header.Set("X-Passcode", passcode)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", secretID)
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		rr := httptest.NewRecorder()
+		handler.HandleRead(rr, req)
+		if status := rr.Code; status != http.StatusTooManyRequests {
+			t.Errorf("wrong status: got %v want %v", status, http.StatusTooManyRequests)
+		}
+		if strings.Contains(rr.Body.String(), secretText) {
+			t.Error("secret must not be returned when no attempt was reserved")
+		}
 	})
 
 	t.Run("not found - lost the delete race", func(t *testing.T) {
-		mockRepo.GetSecretFunc = func(ctx context.Context, id string) ([]byte, error) {
-			return encryptedSecret, nil
-		}
+		mockRepo.ReserveAttemptFunc = reserveFirst
 		mockRepo.DeleteSecretFunc = func(ctx context.Context, id string) (bool, error) {
 			return false, nil
 		}
@@ -494,9 +536,9 @@ func TestHandler_HandleRead(t *testing.T) {
 		}
 	})
 
-	t.Run("internal server error - GetSecret fails", func(t *testing.T) {
-		mockRepo.GetSecretFunc = func(ctx context.Context, id string) ([]byte, error) {
-			return nil, errors.New("redis connection error")
+	t.Run("internal server error - ReserveAttempt fails", func(t *testing.T) {
+		mockRepo.ReserveAttemptFunc = func(ctx context.Context, id string) ([]byte, int64, error) {
+			return nil, 0, errors.New("redis connection error")
 		}
 		req := httptest.NewRequest(http.MethodPost, "/read/"+secretID, nil)
 		req.Header.Set("X-Passcode", passcode)
@@ -537,7 +579,7 @@ func TestHandler_HandleCreate_ExpiryOptions(t *testing.T) {
 					return nil
 				},
 			}
-			handler := NewHandler(mockRepo, "")
+			handler := NewHandler(mockRepo, "", "")
 
 			reqBody := `{"secret":"test","expiry":"` + tc.expiry + `"}`
 			req := httptest.NewRequest(
@@ -566,7 +608,7 @@ func TestHandler_HandleCreate_HTTPSDetection(t *testing.T) {
 			return nil
 		},
 	}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 
 	t.Run("detects HTTPS from X-Forwarded-Proto header", func(t *testing.T) {
 		reqBody := `{"secret":"test"}`
@@ -602,13 +644,33 @@ func TestHandler_HandleCreate_HTTPSDetection(t *testing.T) {
 			t.Errorf("expected HTTP URL, got %s", res.ReadURL)
 		}
 	})
+
+	t.Run("uses the canonical host when set", func(t *testing.T) {
+		canonical := NewHandler(mockRepo, "", "secret.example.com")
+		reqBody := `{"secret":"test"}`
+		req := httptest.NewRequest(http.MethodPost, "/create", strings.NewReader(reqBody))
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Host = "attacker.example"
+		rr := httptest.NewRecorder()
+
+		canonical.HandleCreate(rr, req)
+
+		var res domain.CreateRes
+		if err := json.NewDecoder(rr.Body).Decode(&res); err != nil {
+			t.Fatalf("could not decode response: %v", err)
+		}
+		want := "https://secret.example.com/read/" + res.ID
+		if res.ReadURL != want {
+			t.Errorf("expected %s, got %s", want, res.ReadURL)
+		}
+	})
 }
 
 func TestHandler_HandleCreate_WhitespaceSecret(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{}
-	handler := NewHandler(mockRepo, "")
+	handler := NewHandler(mockRepo, "", "")
 
 	testCases := []struct {
 		name   string
@@ -634,5 +696,63 @@ func TestHandler_HandleCreate_WhitespaceSecret(t *testing.T) {
 					http.StatusBadRequest, rr.Code)
 			}
 		})
+	}
+}
+
+func TestHandleRead_ConcurrentGuessesStayWithinLimit(t *testing.T) {
+	utility.LowerCryptoParamsForTest(t)
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	repo := domain.NewRedisRepository(rdb)
+	router := NewRouter(NewHandler(repo, "", ""), nil, SecurityHeadersConfig{},
+		DefaultRateLimitConfig())
+
+	id := "11111111-2222-3333-4444-555555555555"
+	blob, err := utility.Encrypt(context.Background(), []byte("top secret"), "right-pass-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.StoreSecret(context.Background(), id, blob, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	const guesses = 40
+	codes := make(chan int, guesses)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range guesses {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/read/"+id, nil)
+			req.Header.Set("X-Passcode", "wrong-pass-code")
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+			codes <- rr.Code
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(codes)
+
+	checked := 0
+	for code := range codes {
+		switch code {
+		case http.StatusUnauthorized:
+			checked++ // the passcode was run against the ciphertext
+		case http.StatusTooManyRequests, http.StatusNotFound:
+		default:
+			t.Errorf("unexpected status %d", code)
+		}
+	}
+	if checked != domain.MaxReadAttempts {
+		t.Errorf("%d wrong passcodes were checked, want exactly %d",
+			checked, domain.MaxReadAttempts)
+	}
+	if mr.Exists("secret:" + id) {
+		t.Error("secret should be deleted once every attempt has failed")
 	}
 }
