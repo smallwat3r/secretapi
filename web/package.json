@@ -14,7 +14,7 @@
     "fmt:check": "prettier --check frontend/**/*.{ts,tsx,css}"
   },
   "dependencies": {
-    "preact": "^10.27.2",
+    "preact": "^11.3.0",
     "preact-router": "^4.1.2"
   },
   "devDependencies": {
