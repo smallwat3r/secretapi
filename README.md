@@ -173,7 +173,7 @@ Example response:
 
 ## Hosting SecretAPI
 
-You can host SecretAPI on any server or container platform that supports Docker.  
+You can host SecretAPI on any server or container platform that supports Docker. Images on Docker Hub are tagged per release (`1.2.3`, `1.2`) as well as `latest`, pin a release in production. The server logs its version at startup.  
 For production deployments:
 1. Use HTTPS through a reverse proxy like Nginx or Caddy.  
 2. Protect access to Redis with a password or private network.  
@@ -190,6 +190,16 @@ For production deployments:
 - Stateless: The API stores no passcodes, only encrypted data in Redis.
 
 The encryption protects secrets at rest: Redis, its snapshots and its backups only ever hold ciphertext. It does not hide secrets from the server itself, which receives the plaintext, generates the passcode and returns both the link and the passcode to the creator. Anyone who controls the server, or compromises it, can read secrets as they are created, so only use an instance whose operator you trust.
+
+## Releasing
+
+1. Tag the release on `main` and push the tag, `go install ...@latest` picks it up from then on:
+
+        git tag v1.2.3 && git push origin v1.2.3
+
+2. Publish the image from a clean checkout of that tag. This pushes `1.2.3`, `1.2` and `latest`, and refuses to run anywhere else:
+
+        make docker-release
 
 ## License
 

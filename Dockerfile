@@ -26,9 +26,14 @@ COPY web/embed.go web/robots.txt ./web/
 COPY --from=frontend-builder /src/web/static/dist ./web/static/dist
 
 RUN go build -trimpath -mod=readonly -buildvcs=false -ldflags="-s -w" \
-    -o /out/secret-api ./cmd/server
-RUN go build -trimpath -mod=readonly -buildvcs=false -ldflags="-s -w" \
     -o /out/healthcheck ./cmd/healthcheck
+
+# Version stamped into the server, set with --build-arg VERSION=v1.2.3.
+# Declared late so a new value only rebuilds the server.
+ARG VERSION=dev
+RUN go build -trimpath -mod=readonly -buildvcs=false \
+    -ldflags="-s -w -X github.com/smallwat3r/secretapi/internal/version.Version=${VERSION}" \
+    -o /out/secret-api ./cmd/server
 
 # runtime
 FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5

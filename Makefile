@@ -4,6 +4,9 @@ BINARY_UNIX=$(BINARY_NAME)
 BINARY_CLI_NAME=secret-cli
 BINARY_CLI_UNIX=$(BINARY_CLI_NAME)
 
+# Release version: the vX.Y.Z tag on HEAD, else a git describe string
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+
 # Docker parameters
 DOCKER_IMAGE_NAME=secretapi
 DOCKER_TAG=latest
@@ -59,7 +62,7 @@ lint: ## Run linter on Go and frontend code
 
 docker-build: ## Build Docker image for the application
 	@echo "Building Docker image..."
-	@docker build -t $(DOCKER_IMAGE_NAME):$(DOCKER_TAG) .
+	@docker build --build-arg VERSION=$(VERSION) -t $(DOCKER_IMAGE_NAME):$(DOCKER_TAG) .
 
 docker-run: ## Run the application stack with Docker Compose
 	@echo "Running with Docker Compose..."
@@ -69,7 +72,11 @@ docker-stop: ## Stop Docker Compose services
 	@echo "Stopping Docker Compose services..."
 	@docker compose down
 
-docker-release: ## Build and push multi-platform image to Docker Hub
-	@echo "Releasing Docker image to Docker Hub..."
-	@docker buildx build --platform $(DOCKER_PLATFORMS) \
-		-t $(DOCKER_HUB_REPO):$(DOCKER_TAG) --push .
+docker-release: ## Build and push a multi-platform image, HEAD must be on a vX.Y.Z tag
+	@echo "$(VERSION)" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$$' || \
+		{ echo "error: docker-release needs a clean checkout of a vX.Y.Z tag, got $(VERSION)"; exit 1; }
+	@echo "Releasing $(DOCKER_HUB_REPO) $(VERSION) to Docker Hub..."
+	@v=$(VERSION:v%=%); docker buildx build --platform $(DOCKER_PLATFORMS) \
+		--build-arg VERSION=$(VERSION) \
+		-t $(DOCKER_HUB_REPO):$$v -t $(DOCKER_HUB_REPO):$${v%.*} \
+		-t $(DOCKER_HUB_REPO):latest --push .
