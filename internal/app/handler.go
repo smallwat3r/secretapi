@@ -156,28 +156,35 @@ func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	blob, err := h.repo.GetSecret(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			utility.HttpError(w, http.StatusNotFound, "not found or expired")
-			return
-		}
+	blob, attempt, err := h.repo.ReserveAttempt(r.Context(), id)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		utility.HttpError(w, http.StatusNotFound, "not found or expired")
+		return
+	case errors.Is(err, domain.ErrTooManyAttempts):
+		utility.HttpError(w, http.StatusTooManyRequests,
+			"too many attempts in progress, try again shortly")
+		return
+	case err != nil:
+		log.Printf("failed to reserve read attempt: id=%s err=%v", id, err)
 		utility.HttpError(w, http.StatusInternalServerError, "failed to fetch secret")
 		return
 	}
 
-	plaintext, err := utility.Decrypt(r.Context(), blob, passcode)
+	// The attempt is already counted, so finish checking it even if the
+	// client goes away. The wait is bounded, as each secret allows at most
+	// MaxReadAttempts checks in flight.
+	settle := context.WithoutCancel(r.Context())
+	plaintext, err := utility.Decrypt(settle, blob, passcode)
 	if err != nil {
-		if isContextDone(err) {
-			return
-		}
-		log.Printf("invalid passcode for secret: id=%s", id)
-		attempts, err := h.repo.IncrFailAndMaybeDelete(r.Context(), id)
-		if err != nil {
-			log.Printf("failed to record attempt: id=%s err=%v", id, err)
+		log.Printf("invalid passcode for secret: id=%s attempt=%d", id, attempt)
+		if attempt >= domain.MaxReadAttempts {
+			if _, err := h.repo.DeleteSecret(settle, id); err != nil {
+				log.Printf("failed to delete secret after last attempt: id=%s err=%v", id, err)
+			}
 		}
 		utility.WriteJSON(w, http.StatusUnauthorized, domain.ReadRes{
-			RemainingAttempts: utility.IntPtr(domain.MaxReadAttempts - int(attempts)),
+			RemainingAttempts: utility.IntPtr(domain.MaxReadAttempts - int(attempt)),
 		})
 		return
 	}

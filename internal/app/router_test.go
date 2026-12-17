@@ -80,8 +80,8 @@ func TestNewRouter_ReadEndpoint_ValidUUID(t *testing.T) {
 	utility.LowerCryptoParamsForTest(t)
 
 	mockRepo := &mockSecretRepository{
-		GetSecretFunc: func(ctx context.Context, id string) ([]byte, error) {
-			return nil, domain.ErrNotFound
+		ReserveAttemptFunc: func(ctx context.Context, id string) ([]byte, int64, error) {
+			return nil, 0, domain.ErrNotFound
 		},
 	}
 	handler := NewHandler(mockRepo, "")
