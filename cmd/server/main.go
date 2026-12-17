@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +18,17 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// redactURLError hides url.Parse errors, which quote the whole URL and would
+// write the Redis password to the logs.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return errors.New("not a valid URL, check that special characters " +
+			"in the password are percent-encoded")
+	}
+	return err
+}
+
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
@@ -24,7 +37,7 @@ func main() {
 
 	opt, err := redis.ParseURL(cfg.RedisURL)
 	if err != nil {
-		log.Fatalf("failed to parse redis url: %v", err)
+		log.Fatalf("failed to parse REDIS_URL: %v", redactURLError(err))
 	}
 
 	opt.PoolSize = cfg.RedisPoolSize
