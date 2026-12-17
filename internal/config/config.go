@@ -3,7 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"time"
@@ -87,7 +87,7 @@ func Load() (Config, error) {
 	}
 
 	if cidr := os.Getenv("TRUSTED_PROXY_CIDR"); cidr != "" {
-		if _, _, err := net.ParseCIDR(cidr); err != nil {
+		if _, err := netip.ParsePrefix(cidr); err != nil {
 			return Config{}, fmt.Errorf("TRUSTED_PROXY_CIDR must be a valid CIDR: %w", err)
 		}
 		cfg.TrustedProxyCIDR = cidr

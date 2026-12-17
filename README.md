@@ -61,7 +61,7 @@ Environment variables:
 | `SHUTDOWN_TIMEOUT` | `5s` | Graceful shutdown timeout |
 | `NO_HTTPS` | (unset) | Set to `1` to disable HTTPS enforcement (for development) |
 | `CANONICAL_HOST` | (unset) | Canonical hostname for HTTPS redirects; prevents open redirect via a spoofed `Host` header. Example: `secretapi.example.com` |
-| `TRUSTED_PROXY_CIDR` | (unset) | CIDR range of your trusted reverse proxy. `X-Real-IP`/`X-Forwarded-For` headers are only trusted from this range. Example: `10.0.0.0/8` |
+| `TRUSTED_PROXY_CIDR` | (unset) | CIDR range of your trusted reverse proxy. Rate limiting only reads the client IP from proxy headers on connections from this range: `X-Real-IP` first, which the proxy must overwrite on every request, then the rightmost `X-Forwarded-For` entry outside the range. Example: `10.0.0.0/8` |
 | `DEFAULT_THEME` | (unset) | UI theme preference. Set to `light` or `dark`. |
 | `REDIS_PASSWORD` | (unset) | Redis password. Used by `docker-compose` to configure Redis and embedded in `REDIS_URL` (`redis://:password@host:port/db`). Not read directly by the Go binary. |
 
@@ -174,6 +174,7 @@ You can host SecretAPI on any server or container platform that supports Docker.
 For production deployments:
 1. Use HTTPS through a reverse proxy like Nginx or Caddy.  
 2. Protect access to Redis with a password or private network.  
+3. Set `TRUSTED_PROXY_CIDR` to your proxy's range, or every client shares the proxy's IP and its rate limit. Make sure the proxy overwrites `X-Real-IP` with the address it sees, as a client could otherwise send its own and dodge the limit. Nginx does this with `proxy_set_header X-Real-IP $remote_addr;`. Caddy passes the client's header through unless you add `header_up X-Real-IP {remote_host}` to `reverse_proxy`.  
 
 ## Security notes
 
