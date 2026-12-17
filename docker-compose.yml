@@ -7,13 +7,20 @@ services:
     restart: unless-stopped
     environment:
       PORT: 8080
-      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
-      NO_HTTPS: 1  # Disable HTTPS enforcement for local development
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env, see .env.example}@redis:6379/0
+      # HTTPS enforcement stays off for local development unless NO_HTTPS=0
+      NO_HTTPS: ${NO_HTTPS:-1}
+      CANONICAL_HOST: ${CANONICAL_HOST:-}
+      TRUSTED_PROXY_CIDR: ${TRUSTED_PROXY_CIDR:-}
+      DEFAULT_THEME: ${DEFAULT_THEME:-}
+      REDIS_POOL_SIZE: ${REDIS_POOL_SIZE:-}
+      REDIS_MIN_IDLE: ${REDIS_MIN_IDLE:-}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-}
     depends_on:
       redis:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "/app/healthcheck"]
       interval: 30s
@@ -23,15 +30,18 @@ services:
       - secretapi-net
 
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: redis
     restart: unless-stopped
-    volumes:
-      - redis_data:/data
-    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning",
-              "--requirepass", "${REDIS_PASSWORD}"]
+    # Secrets are short-lived, so nothing is written to disk, no snapshot and
+    # no append-only file. Pending secrets are lost when Redis restarts.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--loglevel", "warning",
+              "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env, see .env.example}"]
+    environment:
+      # Read by redis-cli, so the healthcheck does not pass the password as an argument
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env, see .env.example}
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -39,9 +49,6 @@ services:
       - "6379"
     networks:
       - secretapi-net
-
-volumes:
-  redis_data:
 
 networks:
   secretapi-net:

@@ -39,11 +39,12 @@ Always terminate TLS/SSL and serve the API over HTTPS, for example, by using a r
 - (Optional) Go 1.26 and Node 20 if building manually
 
 ### Quick start with Docker Compose
-Clone the repository and run:
+Clone the repository, create a `.env` with a Redis password and run:
 
+    cp .env.example .env    # then set REDIS_PASSWORD, e.g. to: openssl rand -hex 32
     docker compose up --build
 
-The service will be available at `http://localhost:8080`.
+The service will be available at `http://localhost:8080`, on this machine only. The compose file is meant for local use: HTTPS enforcement is off unless `NO_HTTPS=0`, and Redis keeps secrets in memory only, so they are lost when it restarts.
 
 ### Manual build and run
 
@@ -175,6 +176,7 @@ For production deployments:
 1. Use HTTPS through a reverse proxy like Nginx or Caddy.  
 2. Protect access to Redis with a password or private network.  
 3. Set `TRUSTED_PROXY_CIDR` to your proxy's range, or every client shares the proxy's IP and its rate limit. Make sure the proxy overwrites `X-Real-IP` with the address it sees, as a client could otherwise send its own and dodge the limit. Nginx does this with `proxy_set_header X-Real-IP $remote_addr;`. Caddy passes the client's header through unless you add `header_up X-Real-IP {remote_host}` to `reverse_proxy`.  
+4. Consider turning off Redis persistence (`--save "" --appendonly no`). Secrets are short-lived and stored encrypted, but snapshots put the ciphertexts on disk and in backups, where the passcode can be brute-forced offline at leisure. The trade-off is that pending secrets are lost when Redis restarts.  
 
 ## Security notes
 
