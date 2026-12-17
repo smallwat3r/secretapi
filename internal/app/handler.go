@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -25,6 +26,12 @@ type Handler struct {
 
 func NewHandler(repo domain.SecretRepository, defaultTheme string) *Handler {
 	return &Handler{repo: repo, defaultTheme: defaultTheme}
+}
+
+// isContextDone reports whether err comes from the request context ending,
+// in which case the client is gone or the timeout middleware answers it.
+func isContextDone(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (h *Handler) HandleHealth(w http.ResponseWriter, r *http.Request) {
@@ -92,8 +99,11 @@ func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	blob, err := utility.Encrypt([]byte(req.Secret), passcode)
+	blob, err := utility.Encrypt(r.Context(), []byte(req.Secret), passcode)
 	if err != nil {
+		if isContextDone(err) {
+			return
+		}
 		utility.HttpError(w, http.StatusInternalServerError, "encryption failed")
 		return
 	}
@@ -156,8 +166,11 @@ func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plaintext, err := utility.Decrypt(blob, passcode)
+	plaintext, err := utility.Decrypt(r.Context(), blob, passcode)
 	if err != nil {
+		if isContextDone(err) {
+			return
+		}
 		log.Printf("invalid passcode for secret: id=%s", id)
 		attempts, err := h.repo.IncrFailAndMaybeDelete(r.Context(), id)
 		if err != nil {

@@ -312,7 +312,7 @@ func TestHandler_HandleRead(t *testing.T) {
 		t.Fatalf("failed to generate passcode: %v", err)
 	}
 	secretText := "my-secret"
-	encryptedSecret, _ := utility.Encrypt([]byte(secretText), passcode)
+	encryptedSecret, _ := utility.Encrypt(context.Background(), []byte(secretText), passcode)
 
 	t.Run("successful read", func(t *testing.T) {
 		mockRepo.GetSecretFunc = func(ctx context.Context, id string) ([]byte, error) {

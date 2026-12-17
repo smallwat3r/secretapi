@@ -2,6 +2,8 @@ package utility
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -12,7 +14,7 @@ func TestEncryptDecrypt(t *testing.T) {
 	passcode := "abacus-abdomen-abdominal"
 	plaintext := []byte("this is a very secret message")
 
-	encrypted, err := Encrypt(plaintext, passcode)
+	encrypted, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() error = %v", err)
 	}
@@ -21,7 +23,7 @@ func TestEncryptDecrypt(t *testing.T) {
 		t.Fatal("Encrypt() returned empty byte slice")
 	}
 
-	decrypted, err := Decrypt(encrypted, passcode)
+	decrypted, err := Decrypt(context.Background(), encrypted, passcode)
 	if err != nil {
 		t.Fatalf("Decrypt() error = %v", err)
 	}
@@ -38,14 +40,34 @@ func TestDecrypt_WrongPasscode(t *testing.T) {
 	wrongPasscode := "abide-abiding-ability"
 	plaintext := []byte("this is a very secret message")
 
-	encrypted, err := Encrypt(plaintext, passcode)
+	encrypted, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() error = %v", err)
 	}
 
-	_, err = Decrypt(encrypted, wrongPasscode)
-	if err == nil {
-		t.Error("Decrypt() with wrong passcode should return an error")
+	_, err = Decrypt(context.Background(), encrypted, wrongPasscode)
+	if !errors.Is(err, ErrAuthFailed) {
+		t.Errorf("Decrypt() with wrong passcode: got %v, want ErrAuthFailed", err)
+	}
+}
+
+func TestDeriveKey_GivesUpWhenContextDone(t *testing.T) {
+	LowerCryptoParamsForTest(t)
+
+	// Hold every slot so the next derivation has to wait.
+	for range cap(argonSem) {
+		argonSem <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for range cap(argonSem) {
+			<-argonSem
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Encrypt(ctx, []byte("secret"), "a-b-c"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Encrypt() with a cancelled context: got %v, want context.Canceled", err)
 	}
 }
 
@@ -62,7 +84,7 @@ func TestDecrypt_InvalidBlob(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := Decrypt(tt.blob, passcode); err == nil {
+			if _, err := Decrypt(context.Background(), tt.blob, passcode); err == nil {
 				t.Errorf("Decrypt() with blob '%s' should fail", tt.blob)
 			}
 		})
@@ -129,12 +151,12 @@ func TestEncrypt_EmptyPlaintext(t *testing.T) {
 	passcode := "abacus-abdomen-abdominal"
 	plaintext := []byte("")
 
-	encrypted, err := Encrypt(plaintext, passcode)
+	encrypted, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() with empty plaintext error = %v", err)
 	}
 
-	decrypted, err := Decrypt(encrypted, passcode)
+	decrypted, err := Decrypt(context.Background(), encrypted, passcode)
 	if err != nil {
 		t.Fatalf("Decrypt() error = %v", err)
 	}
@@ -151,12 +173,12 @@ func TestEncrypt_LargePlaintext(t *testing.T) {
 	// 64KB of data
 	plaintext := bytes.Repeat([]byte("a"), 64*1024)
 
-	encrypted, err := Encrypt(plaintext, passcode)
+	encrypted, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() with large plaintext error = %v", err)
 	}
 
-	decrypted, err := Decrypt(encrypted, passcode)
+	decrypted, err := Decrypt(context.Background(), encrypted, passcode)
 	if err != nil {
 		t.Fatalf("Decrypt() error = %v", err)
 	}
@@ -173,12 +195,12 @@ func TestEncrypt_BinaryData(t *testing.T) {
 	// Binary data with null bytes and special characters
 	plaintext := []byte{0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00, 0x7F}
 
-	encrypted, err := Encrypt(plaintext, passcode)
+	encrypted, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() with binary data error = %v", err)
 	}
 
-	decrypted, err := Decrypt(encrypted, passcode)
+	decrypted, err := Decrypt(context.Background(), encrypted, passcode)
 	if err != nil {
 		t.Fatalf("Decrypt() error = %v", err)
 	}
@@ -194,12 +216,12 @@ func TestEncrypt_SameInputDifferentOutput(t *testing.T) {
 	passcode := "abacus-abdomen-abdominal"
 	plaintext := []byte("test message")
 
-	encrypted1, err := Encrypt(plaintext, passcode)
+	encrypted1, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() error = %v", err)
 	}
 
-	encrypted2, err := Encrypt(plaintext, passcode)
+	encrypted2, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() error = %v", err)
 	}
@@ -216,7 +238,7 @@ func TestEncrypt_OutputFormat(t *testing.T) {
 	passcode := "abacus-abdomen-abdominal"
 	plaintext := []byte("test")
 
-	encrypted, err := Encrypt(plaintext, passcode)
+	encrypted, err := Encrypt(context.Background(), plaintext, passcode)
 	if err != nil {
 		t.Fatalf("Encrypt() error = %v", err)
 	}

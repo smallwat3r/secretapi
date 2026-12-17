@@ -1,6 +1,7 @@
 package utility
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -24,14 +25,19 @@ const (
 	argonThreads      = 4
 )
 
+// ErrAuthFailed is returned by Decrypt when the passcode does not open the blob.
+var ErrAuthFailed = errors.New("auth failed")
+
 // argonMemory is the Argon2id memory cost in KiB (64 MB). It is a variable
 // only so tests can lower it, see LowerCryptoParamsForTest.
 var argonMemory uint32 = 64 * 1024
 
 // argonSem caps concurrent key derivations. Each one allocates argonMemory,
 // so without a cap a burst of requests could exhaust memory regardless of the
-// per-IP rate limit.
-var argonSem = make(chan struct{}, runtime.NumCPU())
+// per-IP rate limit. GOMAXPROCS follows the container's CPU quota, unlike
+// NumCPU which counts every CPU of the host, and operators can lower it with
+// the GOMAXPROCS environment variable to fit a tight memory limit.
+var argonSem = make(chan struct{}, runtime.GOMAXPROCS(0))
 
 func GeneratePasscode() (string, error) {
 	words := make([]string, 0, passcodeWordCount)
@@ -45,10 +51,17 @@ func GeneratePasscode() (string, error) {
 	return strings.Join(words, "-"), nil
 }
 
-func deriveKey(passcode string, salt []byte) []byte {
-	argonSem <- struct{}{}
+// deriveKey waits for a free derivation slot, or gives up once ctx is done so
+// abandoned requests do not stay queued. A derivation that has started always
+// runs to completion.
+func deriveKey(ctx context.Context, passcode string, salt []byte) ([]byte, error) {
+	select {
+	case argonSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	defer func() { <-argonSem }()
-	return argon2.IDKey([]byte(passcode), salt, argonTime, argonMemory, argonThreads, keyLen)
+	return argon2.IDKey([]byte(passcode), salt, argonTime, argonMemory, argonThreads, keyLen), nil
 }
 
 // zeroBytes overwrites a byte slice with zeros to clear sensitive data from memory.
@@ -58,12 +71,17 @@ func zeroBytes(b []byte) {
 	}
 }
 
-func Encrypt(plaintext []byte, passcode string) ([]byte, error) {
+// Encrypt seals plaintext under a key derived from passcode. It returns
+// ctx.Err() if ctx is done before a key derivation slot frees up.
+func Encrypt(ctx context.Context, plaintext []byte, passcode string) ([]byte, error) {
 	salt := make([]byte, saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return nil, fmt.Errorf("salt: %w", err)
 	}
-	key := deriveKey(passcode, salt)
+	key, err := deriveKey(ctx, passcode, salt)
+	if err != nil {
+		return nil, err
+	}
 	defer zeroBytes(key) // Clear key from memory after use
 
 	block, err := aes.NewCipher(key)
@@ -91,7 +109,10 @@ func Encrypt(plaintext []byte, passcode string) ([]byte, error) {
 	return []byte(out), nil
 }
 
-func Decrypt(blob []byte, passcode string) ([]byte, error) {
+// Decrypt opens a blob produced by Encrypt. It returns ErrAuthFailed when the
+// passcode is wrong, and ctx.Err() if ctx is done before a key derivation slot
+// frees up.
+func Decrypt(ctx context.Context, blob []byte, passcode string) ([]byte, error) {
 	s := string(blob)
 	if !strings.HasPrefix(s, "v1:") {
 		return nil, errors.New("unsupported format")
@@ -109,7 +130,10 @@ func Decrypt(blob []byte, passcode string) ([]byte, error) {
 	nonce := raw[saltLen : saltLen+nonceLen]
 	ct := raw[saltLen+nonceLen:]
 
-	key := deriveKey(passcode, salt)
+	key, err := deriveKey(ctx, passcode, salt)
+	if err != nil {
+		return nil, err
+	}
 	defer zeroBytes(key) // Clear key from memory after use
 
 	block, err := aes.NewCipher(key)
@@ -122,7 +146,7 @@ func Decrypt(blob []byte, passcode string) ([]byte, error) {
 	}
 	pt, err := gcm.Open(nil, nonce, ct, nil)
 	if err != nil {
-		return nil, errors.New("auth failed")
+		return nil, ErrAuthFailed
 	}
 	return pt, nil
 }
