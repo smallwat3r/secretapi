@@ -36,7 +36,10 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
       with:
-        go-version: '1.26'
+        # The exact patch the Dockerfile's golang image ships, so govulncheck
+        # scans the standard library the server is built with. A minor-only
+        # version takes whatever patch the runner has cached.
+        go-version: '1.26.12'
     - name: Build
       run: go build -v ./...
     - name: Test
