@@ -177,16 +177,17 @@ For production deployments:
 2. Protect access to Redis with a password or private network.  
 3. Set `TRUSTED_PROXY_CIDR` to your proxy's range, or every client shares the proxy's IP and its rate limit. Make sure the proxy overwrites `X-Real-IP` with the address it sees, as a client could otherwise send its own and dodge the limit. Nginx does this with `proxy_set_header X-Real-IP $remote_addr;`. Caddy passes the client's header through unless you add `header_up X-Real-IP {remote_host}` to `reverse_proxy`.  
 4. Consider turning off Redis persistence (`--save "" --appendonly no`). Secrets are short-lived and stored encrypted, but snapshots put the ciphertexts on disk and in backups, where the passcode can be brute-forced offline at leisure. The trade-off is that pending secrets are lost when Redis restarts.  
+5. Size memory for key derivation: each one needs 64 MiB, and at most `GOMAXPROCS` run at once, which defaults to the container's CPU limit. Allow that many times 64 MiB on top of the server's own needs, or lower `GOMAXPROCS`.  
 
 ## Security notes
 
 - Encryption: AES-256-GCM.  
 - Key derivation: [Argon2id](https://pkg.go.dev/golang.org/x/crypto/argon2#hdr-Argon2id).  
 - Ephemerality: Secrets expire automatically and are deleted after reading or too many read attempts.  
-- Passcode: A memorable passcode is generated on the server for each secret by combining three random words (e.g., `word1-word2-word3`). With a word list of 7,775 words, this results in over 470 billion possible passcodes (7,775³), making it computationally infeasible to guess, also the secret gets deleted after 3 wrongs read attempts.
+- Passcode: A memorable passcode is generated on the server for each secret by combining three random words (e.g., `word1-word2-word3`). With a word list of 7,775 words, this results in over 470 billion possible passcodes (7,775³, about 39 bits). Guessing through the API is hopeless, as a secret is deleted after 3 wrong attempts, even when they are sent in parallel. Someone holding a copy of the Redis data could try passcodes offline instead, at the cost of one Argon2id derivation each, so keep Redis private and its data off disk (see [Hosting SecretAPI](#hosting-secretapi)).
 - Stateless: The API stores no passcodes, only encrypted data in Redis.
 
-SecretAPI is designed to minimize exposure, even the host server cannot decrypt stored secrets without the user's passcode.
+The encryption protects secrets at rest: Redis, its snapshots and its backups only ever hold ciphertext. It does not hide secrets from the server itself, which receives the plaintext, generates the passcode and returns both the link and the passcode to the creator. Anyone who controls the server, or compromises it, can read secrets as they are created, so only use an instance whose operator you trust.
 
 ## License
 
