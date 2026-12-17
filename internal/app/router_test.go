@@ -162,3 +162,21 @@ func TestNewRouter_RedirectSlashes(t *testing.T) {
 			http.StatusMovedPermanently, rr.Code)
 	}
 }
+
+func TestNewRouter_APIResponsesAreNotStored(t *testing.T) {
+	handler := NewHandler(&mockSecretRepository{}, "", "")
+	router := NewRouter(handler, nil, SecurityHeadersConfig{}, DefaultRateLimitConfig())
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/config"},
+		{http.MethodPost, "/read/550e8400-e29b-41d4-a716-446655440000"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("X-Passcode", "a-b-c")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s: Cache-Control = %q, want no-store", tc.method, tc.path, got)
+		}
+	}
+}

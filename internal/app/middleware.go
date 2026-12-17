@@ -40,6 +40,15 @@ func ContentLengthValidator(maxSize int64) func(http.Handler) http.Handler {
 	}
 }
 
+// NoStore stops browsers and proxies from keeping API responses, which can
+// carry a passcode or a decrypted secret.
+func NoStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // SecurityHeadersConfig holds configuration for security headers middleware.
 type SecurityHeadersConfig struct {
 	RequireHTTPS  bool

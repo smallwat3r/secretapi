@@ -45,9 +45,9 @@ func NewRouter(h *Handler, rdb *redis.Client, secCfg SecurityHeadersConfig, rlCf
 	r.Get("/about", h.HandleIndexHTML)
 	r.Get("/read/{id:[0-9a-fA-F-]{36}}", h.HandleIndexHTML)
 
-	// API routes (rate limited)
+	// API routes (rate limited, never stored by caches)
 	r.Group(func(r chi.Router) {
-		r.Use(rl.Handler)
+		r.Use(NoStore, rl.Handler)
 		r.Get("/config", h.HandleConfig)
 		r.Post("/create", h.HandleCreate)
 		r.Post("/read/{id:[0-9a-fA-F-]{36}}", h.HandleRead)
