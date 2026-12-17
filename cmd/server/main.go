@@ -41,7 +41,12 @@ func main() {
 	}
 
 	repo := domain.NewRedisRepository(rdb)
-	handler := app.NewHandler(repo, cfg.DefaultTheme)
+	handler := app.NewHandler(repo, cfg.DefaultTheme, cfg.CanonicalHost)
+
+	if cfg.RequireHTTPS && cfg.CanonicalHost == "" {
+		log.Println("warning: CANONICAL_HOST is not set, HTTPS redirects and " +
+			"read links will use the Host header sent by the client")
+	}
 
 	secCfg := app.SecurityHeadersConfig{
 		RequireHTTPS:  cfg.RequireHTTPS,

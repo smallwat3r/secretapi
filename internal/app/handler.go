@@ -20,12 +20,13 @@ import (
 )
 
 type Handler struct {
-	repo         domain.SecretRepository
-	defaultTheme string
+	repo          domain.SecretRepository
+	defaultTheme  string
+	canonicalHost string // host for read URLs, falls back to the request's Host if empty
 }
 
-func NewHandler(repo domain.SecretRepository, defaultTheme string) *Handler {
-	return &Handler{repo: repo, defaultTheme: defaultTheme}
+func NewHandler(repo domain.SecretRepository, defaultTheme, canonicalHost string) *Handler {
+	return &Handler{repo: repo, defaultTheme: defaultTheme, canonicalHost: canonicalHost}
 }
 
 // isContextDone reports whether err comes from the request context ending,
@@ -123,9 +124,13 @@ func (h *Handler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	if isHTTPS(r) {
 		scheme = "https"
 	}
+	host := h.canonicalHost
+	if host == "" {
+		host = r.Host
+	}
 	readURL := &url.URL{
 		Scheme: scheme,
-		Host:   r.Host,
+		Host:   host,
 		Path:   "/read/" + id,
 	}
 
