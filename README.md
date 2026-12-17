@@ -89,6 +89,8 @@ This command will build and install the binary to your Go bin path (`$GOPATH/bin
 go install github.com/smallwat3r/secretapi/cmd/secret-cli@latest
 ```
 
+`@latest` installs the most recent release, use `@v1.2.3` to pin one. Run `secret-cli version` to see which version is installed.
+
 **2. Build from Source**
 
 If you have cloned the repository, you can build and install it using the `Makefile`:

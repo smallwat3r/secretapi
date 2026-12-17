@@ -14,6 +14,7 @@ import (
 	"github.com/smallwat3r/secretapi/internal/app"
 	"github.com/smallwat3r/secretapi/internal/config"
 	"github.com/smallwat3r/secretapi/internal/domain"
+	"github.com/smallwat3r/secretapi/internal/version"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -82,7 +83,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("listening on %s", cfg.ListenAddr())
+		log.Printf("secretapi %s listening on %s", version.String(), cfg.ListenAddr())
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %s\n", err)
 		}

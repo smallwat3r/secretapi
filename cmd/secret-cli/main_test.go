@@ -135,6 +135,9 @@ func TestPrintUsage(t *testing.T) {
 	if !strings.Contains(buf.String(), "help") {
 		t.Errorf("Expected output to contain 'help', got '%s'", buf.String())
 	}
+	if !strings.Contains(buf.String(), "version") {
+		t.Errorf("Expected output to contain 'version', got '%s'", buf.String())
+	}
 }
 
 func TestCheckTransport(t *testing.T) {

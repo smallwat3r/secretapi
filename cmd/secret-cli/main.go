@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/smallwat3r/secretapi/internal/domain"
+	"github.com/smallwat3r/secretapi/internal/version"
 
 	"golang.org/x/term"
 )
@@ -71,6 +72,8 @@ func main() {
 			passcode = readPasscode()
 		}
 		readSecret(urlArg, passcode)
+	case "version", "--version":
+		fmt.Printf("secret-cli %s\n", version.String())
 	case "help":
 		printUsage()
 	default:
@@ -88,6 +91,7 @@ func printUsage() {
 		strings.Join(domain.ExpiryOptions, ", "))
 	fmt.Println("                             Omit the secret or pass - to read it from stdin")
 	fmt.Println("  read <url> [passcode]      Read a secret, prompts for the passcode if omitted")
+	fmt.Println("  version                    Show the CLI version")
 	fmt.Println("  help                       Show this help message")
 	fmt.Println("\nEnvironment variables:")
 	fmt.Println("  SECRET_API_URL             Set the base URL for the secret API")
