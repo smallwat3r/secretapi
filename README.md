@@ -99,11 +99,11 @@ sudo mv secret-cli /usr/local/bin/
 
 #### Configuration
 
-By default, the CLI uses `https://secret.smallwat3r.com` as the API server. You can specify a different server by setting the `SECRET_API_URL` environment variable.
+By default, the CLI uses `https://secret.smallwat3r.com` as the API server. You can specify a different server by setting the `SECRET_API_URL` environment variable. The CLI only talks to servers over HTTPS, plain `http://` is accepted for `localhost` alone, and it will not follow a redirect to another host.
 
 Example:
 ```bash
-export SECRET_API_URL="http://<my_domain>"
+export SECRET_API_URL="https://<my_domain>"
 secret-cli create "a secret value"
 ```
 
@@ -138,7 +138,7 @@ $ secret-cli read http://localhost:8080/read/d47ef7c1-4a3b-412f-b6ab-5c25b2b68d3
 This is top secret
 ```
 
-Omit the passcode to be prompted for it, which keeps it out of your shell history.
+Omit the passcode to be prompted for it, which keeps it out of your shell history and off the screen.
 
 ### API Usage
 

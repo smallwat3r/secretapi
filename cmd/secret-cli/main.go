@@ -8,18 +8,23 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/smallwat3r/secretapi/internal/domain"
+
+	"golang.org/x/term"
 )
 
 const defaultBaseURL = "https://secret.smallwat3r.com"
 
 const (
 	maxRetries    = 5
+	maxRedirects  = 10
 	retryDelay    = 1 * time.Second
 	clientTimeout = 30 * time.Second
 )
@@ -63,8 +68,7 @@ func main() {
 		if len(os.Args) == 4 {
 			passcode = os.Args[3]
 		} else {
-			fmt.Fprint(os.Stderr, "Passcode: ")
-			passcode = readLine()
+			passcode = readPasscode()
 		}
 		readSecret(urlArg, passcode)
 	case "help":
@@ -98,6 +102,22 @@ func readStdin() string {
 	return string(b)
 }
 
+// readPasscode prompts for the passcode, without echoing it when stdin is a
+// terminal.
+func readPasscode() string {
+	fmt.Fprint(os.Stderr, "Passcode: ")
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return readLine()
+	}
+	b, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		log.Fatalf("failed to read passcode: %v", err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
 func readLine() string {
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil && line == "" {
@@ -106,9 +126,74 @@ func readLine() string {
 	return strings.TrimSpace(line)
 }
 
+// isLoopback reports whether host is this machine, where plain http is fine.
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+// checkTransport refuses plain http to anything but this machine, as the
+// secret or the passcode would otherwise cross the network unencrypted.
+func checkTransport(u *url.URL) error {
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopback(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("refusing to send secrets over plain http to %s, use https", u.Host)
+	default:
+		return fmt.Errorf("unsupported URL scheme %q, use https", u.Scheme)
+	}
+}
+
+// checkRedirect only follows redirects that stay on the same host over an
+// allowed transport, since Go copies custom headers such as X-Passcode onto
+// the redirected request.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+		return fmt.Errorf("refusing to follow a redirect to another host: %s", req.URL.Host)
+	}
+	return checkTransport(req.URL)
+}
+
+// sanitizeForTerminal escapes control characters other than tabs and line
+// breaks, so text from the server cannot send escape sequences to the
+// terminal.
+func sanitizeForTerminal(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+			fmt.Fprintf(&b, "\\x%02x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// parseServerURL parses a URL given by the user and checks its transport.
+func parseServerURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTransport(u); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
 // doRequestWithRetry handles retries for serverless instances that may need to wake up.
 func doRequestWithRetry(req *http.Request) (*http.Response, error) {
-	client := &http.Client{Timeout: clientTimeout}
+	client := &http.Client{Timeout: clientTimeout, CheckRedirect: checkRedirect}
 
 	for i := 0; i < maxRetries; i++ {
 		if i > 0 {
@@ -133,6 +218,10 @@ func doRequestWithRetry(req *http.Request) (*http.Response, error) {
 }
 
 func createSecret(baseURL, secret, expiry string) {
+	if _, err := parseServerURL(baseURL); err != nil {
+		log.Fatalf("invalid SECRET_API_URL: %v", err)
+	}
+
 	reqBody, err := json.Marshal(domain.CreateReq{Secret: secret, Expiry: expiry})
 	if err != nil {
 		log.Fatalf("failed to marshal request: %v", err)
@@ -155,7 +244,8 @@ func createSecret(baseURL, secret, expiry string) {
 
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
-		log.Fatalf("failed to create secret: status %d, body: %s", resp.StatusCode, body)
+		log.Fatalf("failed to create secret: status %d, body: %s",
+			resp.StatusCode, sanitizeForTerminal(string(body)))
 	}
 
 	var createRes domain.CreateRes
@@ -164,8 +254,8 @@ func createSecret(baseURL, secret, expiry string) {
 	}
 
 	fmt.Println("Your secret is ready to share:")
-	fmt.Printf("URL: %s\n", createRes.ReadURL)
-	fmt.Printf("Passcode: %s\n", createRes.Passcode)
+	fmt.Printf("URL: %s\n", sanitizeForTerminal(createRes.ReadURL))
+	fmt.Printf("Passcode: %s\n", sanitizeForTerminal(createRes.Passcode))
 	fmt.Printf("Expires: %s\n", createRes.ExpiresAt.Format(time.RFC1123))
 }
 
@@ -180,6 +270,9 @@ func readSecret(rawURL, passcode string) {
 	if parsedURL.Scheme == "http" && strings.Contains(parsedURL.Host, "smallwat3r.com") {
 		parsedURL.Scheme = "https"
 		rawURL = parsedURL.String()
+	}
+	if err := checkTransport(parsedURL); err != nil {
+		log.Fatalf("invalid URL: %v", err)
 	}
 
 	req, err := http.NewRequest("POST", rawURL, nil)
@@ -197,7 +290,8 @@ func readSecret(rawURL, passcode string) {
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		log.Fatalf("failed to read secret: status %d, body: %s", resp.StatusCode, body)
+		log.Fatalf("failed to read secret: status %d, body: %s",
+			resp.StatusCode, sanitizeForTerminal(string(body)))
 	}
 
 	var readRes domain.ReadRes
@@ -205,5 +299,11 @@ func readSecret(rawURL, passcode string) {
 		log.Fatalf("failed to decode response: %v", err)
 	}
 
-	fmt.Println(readRes.Secret)
+	// Piped output keeps the secret byte for byte, a terminal gets control
+	// characters escaped.
+	secret := readRes.Secret
+	if term.IsTerminal(int(os.Stdout.Fd())) {
+		secret = sanitizeForTerminal(secret)
+	}
+	fmt.Println(secret)
 }

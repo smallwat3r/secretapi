@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,5 +134,70 @@ func TestPrintUsage(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "help") {
 		t.Errorf("Expected output to contain 'help', got '%s'", buf.String())
+	}
+}
+
+func TestCheckTransport(t *testing.T) {
+	cases := []struct {
+		raw string
+		ok  bool
+	}{
+		{"https://secret.example.com/read/x", true},
+		{"http://localhost:8080/read/x", true},
+		{"http://127.0.0.1:8080/read/x", true},
+		{"http://[::1]:8080/read/x", true},
+		{"http://secret.example.com/read/x", false},
+		{"http://10.0.0.5:8080/read/x", false},
+		{"ftp://secret.example.com/read/x", false},
+	}
+	for _, c := range cases {
+		u, err := url.Parse(c.raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", c.raw, err)
+		}
+		if err := checkTransport(u); (err == nil) != c.ok {
+			t.Errorf("checkTransport(%q) = %v, want ok=%v", c.raw, err, c.ok)
+		}
+	}
+}
+
+func TestRedirectToAnotherHostKeepsThePasscode(t *testing.T) {
+	var leaked atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Passcode") != "" {
+			leaked.Store(true)
+		}
+	}))
+	defer other.Close()
+
+	// Same machine, different host name, so the client sees another host.
+	target := strings.Replace(other.URL, "127.0.0.1", "localhost", 1) + "/read/x"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	req, err := http.NewRequest(http.MethodPost, origin.URL+"/read/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Passcode", "test-passcode")
+	resp, err := doRequestWithRetry(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected the cross-host redirect to be refused")
+	}
+	if leaked.Load() {
+		t.Fatal("passcode was sent to the redirect target")
+	}
+}
+
+func TestSanitizeForTerminal(t *testing.T) {
+	// U+009B is the 8-bit CSI, a lone 0x9b byte is invalid UTF-8 and is
+	// replaced rather than passed through.
+	got := sanitizeForTerminal("line one\n\ttab\x1b]52;c;ZXZpbA==\x07\u009b\x9bend")
+	want := "line one\n\ttab\\x1b]52;c;ZXZpbA==\\x07\\x9b\uFFFDend"
+	if got != want {
+		t.Errorf("sanitizeForTerminal() = %q, want %q", got, want)
 	}
 }
